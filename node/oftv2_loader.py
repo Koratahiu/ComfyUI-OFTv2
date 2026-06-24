@@ -142,13 +142,13 @@ class OFTRotationUtil:
 
         if self.oft_cans:
             id_mat = torch.eye(self.block_size, device=Q.device, dtype=Q.dtype).repeat(b, 1, 1)
-            G = id_mat + Q_skew
+            # Squaring the matrix doubles the rotation range and matches Cayley (I + 2Q).
+            Q_squared = torch.bmm(Q_skew, Q_skew)
+            G = id_mat + 2 * Q_skew + Q_squared
             # Empirically, BF16 requires 5 steps to converge to ortho error ~1e-2 (its limit)
             # While FP32 takes 7 steps to converge to ortho error ~1e-6
             steps = 5 if G.dtype == torch.bfloat16 else 7
-            R_half = self._cans_newton_schulz_iteration(G=G, steps=steps)
-            # Squaring the matrix doubles the rotation range from (-90°, 90°) to (-180°, 180°) and matches Cayley (I + 2Q).
-            R = torch.bmm(R_half, R_half)
+            R = self._cans_newton_schulz_iteration(G=G, steps=steps)
         elif self.use_cayley_neumann:
             R = torch.eye(self.block_size, device=Q.device, dtype=Q.dtype).repeat(b, 1, 1)
             if self.num_cayley_neumann_terms > 1:
