@@ -19,9 +19,9 @@ class OFTRotationUtil:
         coft: bool = False,
         eps: float = 6e-5,
         use_cayley_neumann: bool = True,
-        num_cayley_neumann_terms: int = 5,
         scaled_oft: bool = False,
         clipped_oft: Optional[torch.Tensor] = None,
+        use_matrix_exp: bool = False,
         oft_cans: bool = False,
     ):
         self.weight = weight
@@ -29,8 +29,8 @@ class OFTRotationUtil:
         self.coft = coft
         self.eps = eps
         self.oft_cans = oft_cans
-        self.use_cayley_neumann = use_cayley_neumann and not oft_cans
-        self.num_cayley_neumann_terms = num_cayley_neumann_terms
+        self.use_matrix_exp = use_matrix_exp
+        self.use_cayley_neumann = use_cayley_neumann
         self.use_scaled_oft = scaled_oft
         self.clipped_oft = clipped_oft
         self.rows, self.cols = torch.triu_indices(self.block_size, self.block_size, 1)
@@ -141,29 +141,48 @@ class OFTRotationUtil:
             Q_skew = Q_skew * (max_norm / torch.clamp(sigma, min=max_norm))
 
         if self.oft_cans:
-            id_mat = torch.eye(self.block_size, device=Q.device, dtype=Q.dtype).repeat(b, 1, 1)
-            # Squaring the matrix doubles the rotation range and matches Cayley (I + 2Q).
+            eye_matrix = torch.eye(self.block_size, device=Q_skew.device, dtype=Q_skew.dtype).expand(b, -1, -1)
+            if self.use_matrix_exp:
+                # Scale down by 2^3 = 8
+                k = 3
+                Q_scaled = Q_skew / (2.0 ** k)
+                Q_squared = torch.bmm(Q_scaled, Q_scaled)
+                c = 4.0 - 2.0 * math.sqrt(2.0)
+                d = 6.0 - 4.0 * math.sqrt(2.0)
+                inner = eye_matrix * 2.0 + Q_scaled * c + Q_squared * d
+                G = eye_matrix + Q_scaled * 2.0 + torch.bmm(Q_squared, inner)
+                # Repeated squaring (restores 2*theta geodesic)
+                for _ in range(k):
+                    G = torch.bmm(G, G)
+                # Empirically, 3 steps for BF16 (hits precision floor), 5 for FP32 (hits 1e-7)
+                steps = 3 if G.dtype == torch.bfloat16 else 5
+                R = self._cans_newton_schulz_iteration(G=G, steps=steps)
+            else:
+                # Cayley path
+                Q_squared = torch.bmm(Q_skew, Q_skew)
+                # Compute G = (I + Q)^2 = I + 2Q + Q^2
+                # Squaring the matrix doubles the rotation range and matches Cayley (I + 2Q).
+                G = eye_matrix + 2 * Q_skew + Q_squared
+                # Empirically, BF16 requires 5 steps to converge to ortho error ~1e-2 (its limit)
+                # While FP32 takes 7 steps to converge to ortho error ~1e-6
+                steps = 5 if G.dtype == torch.bfloat16 else 7
+                R = self._cans_newton_schulz_iteration(G=G, steps=steps)
+        elif self.use_matrix_exp:
+            eye_matrix = torch.eye(self.block_size, device=Q.device, dtype=Q.dtype).repeat(b, 1, 1)
             Q_squared = torch.bmm(Q_skew, Q_skew)
-            G = id_mat + 2 * Q_skew + Q_squared
-            # Empirically, BF16 requires 5 steps to converge to ortho error ~1e-2 (its limit)
-            # While FP32 takes 7 steps to converge to ortho error ~1e-6
-            steps = 5 if G.dtype == torch.bfloat16 else 7
-            R = self._cans_newton_schulz_iteration(G=G, steps=steps)
+            c = 4.0 - 2.0 * math.sqrt(2.0)
+            d = 6.0 - 4.0 * math.sqrt(2.0)
+            inner = eye_matrix * 2.0 + Q_skew * c + Q_squared * d
+            R = eye_matrix + Q_skew * 2.0 + torch.bmm(Q_squared, inner)
         elif self.use_cayley_neumann:
-            R = torch.eye(self.block_size, device=Q.device, dtype=Q.dtype).repeat(b, 1, 1)
-            if self.num_cayley_neumann_terms > 1:
-                R.add_(Q_skew, alpha=2.0)
-                if self.num_cayley_neumann_terms > 2:
-                    Q_squared = torch.bmm(Q_skew, Q_skew)
-                    R.add_(Q_squared, alpha=2.0)
-                    Q_power = Q_squared
-                    for _ in range(3, self.num_cayley_neumann_terms - 1):
-                        Q_power = torch.bmm(Q_power, Q_skew)
-                        R.add_(Q_power, alpha=2.0)
-                    Q_power = torch.bmm(Q_power, Q_skew)
-                    R.add_(Q_power)
+            eye_matrix = torch.eye(self.block_size, device=Q.device, dtype=Q.dtype).repeat(b, 1, 1)
+            Q_squared = torch.bmm(Q_skew, Q_skew)
+            # inner = 2I + 2Q + Q^2
+            inner = eye_matrix * 2.0 + Q_skew * 2.0 + Q_squared
+            # R = I + 2Q + Q^2 * inner
+            R = eye_matrix + Q_skew * 2.0 + torch.bmm(Q_squared, inner)
         else:
-            id_mat = torch.eye(self.block_size, device=Q_skew.device).unsqueeze(0).expand_as(Q_skew)
+            id_mat = torch.eye(self.block_size, device=Q_skew.device, dtype=Q_skew.dtype).unsqueeze(0).expand_as(Q_skew)
             R = torch.linalg.solve(id_mat + Q_skew, id_mat - Q_skew, left=False)
         return R.to(previous_dtype)
 
@@ -207,7 +226,7 @@ class OFTv2Adapter(WeightAdapterBase):
             loaded_keys.add(oft_r_weight_name)
             is_scaled = False
             if scaled_oft_flag_name in lora:
-                is_scaled = True
+                is_scaled = bool(lora[scaled_oft_flag_name].item())
                 loaded_keys.add(scaled_oft_flag_name)
 
             clipped_oft = None
@@ -216,10 +235,16 @@ class OFTv2Adapter(WeightAdapterBase):
                 clipped_oft = lora[clipped_oft_name]
                 loaded_keys.add(clipped_oft_name)
 
+            use_matrix_exp = False
+            matrix_exp_oft_name = f"{x}.oft_R.matrix_exp_oft"
+            if matrix_exp_oft_name in lora:
+                use_matrix_exp = bool(lora[matrix_exp_oft_name].item())
+                loaded_keys.add(matrix_exp_oft_name)
+
             is_cans = False
             cans_oft_name = f"{x}.oft_R.cans_oft"
             if cans_oft_name in lora:
-                is_cans = True
+                is_cans = bool(lora[cans_oft_name].item())
                 loaded_keys.add(cans_oft_name)
 
             # DoRA-OFT (legacy for backward support)
@@ -239,7 +264,7 @@ class OFTv2Adapter(WeightAdapterBase):
                 dora_log_multiplier = lora[dora_log_multiplier_name]
                 loaded_keys.add(dora_log_multiplier_name)
 
-            weights = (oft_r_weight, alpha, dora_scale, is_scaled, initial_norm, dora_log_multiplier, clipped_oft, is_cans)
+            weights = (oft_r_weight, alpha, dora_scale, is_scaled, initial_norm, dora_log_multiplier, clipped_oft, use_matrix_exp, is_cans)
             return cls(loaded_keys, weights)
         return None
 
@@ -257,7 +282,7 @@ class OFTv2Adapter(WeightAdapterBase):
         if strength == 0.0:
             return weight
 
-        oft_r_weight_orig, alpha, dora_scale, is_scaled, initial_norm, dora_log_multiplier, clipped_oft, is_cans = self.weights
+        oft_r_weight_orig, alpha, dora_scale, is_scaled, initial_norm, dora_log_multiplier, clipped_oft, use_matrix_exp, is_cans = self.weights
 
         try:
             oft_r_weight_processed = oft_r_weight_orig.to(weight.device, dtype=intermediate_dtype)
@@ -289,17 +314,17 @@ class OFTv2Adapter(WeightAdapterBase):
 
             # Pass the unscaled weight to the utility to get the full rotation matrix
             util = OFTRotationUtil(
-                oft_r_weight_processed, 
-                block_size, 
+                oft_r_weight_processed,
+                block_size,
                 scaled_oft=is_scaled,
                 clipped_oft=clipped_oft,
+                use_matrix_exp=use_matrix_exp,
                 oft_cans=is_cans,
             )
             orth_rotate = util.get_rotation_matrix()
 
-
-            # For Linear layers,  rotates the input (x @ R), equivalent to rotating weights by R.T (W @ R.T).
-            # For Conv2d layers,  rotates the weights directly (W @ R) to preserve spatial information.
+            # For Linear layers, rotates the input (x @ R), equivalent to rotating weights by R.T (W @ R.T).
+            # For Conv2d layers, rotates the weights directly (W @ R) to preserve spatial information.
 
             # Linear delta: W @ (R.T - I)
             # Conv2d delta: W @ (R - I)
@@ -307,7 +332,7 @@ class OFTv2Adapter(WeightAdapterBase):
 
             # Use weight dimension to determine layer type. Linear is 2D, Conv2d is 4D.
             is_conv2d = base_weight.dim() == 4
-            
+
             if is_conv2d:
                 # Use R for Conv2d layers
                 rotation_matrix_for_weight = orth_rotate
@@ -327,7 +352,7 @@ class OFTv2Adapter(WeightAdapterBase):
                 w_diff_reshaped = torch.einsum("ork, kc -> orc", w_reshaped, diff_matrix.squeeze(0))
             else:
                 w_diff_reshaped = torch.einsum("ork, rkc -> orc", w_reshaped, diff_matrix)
-            
+
             lora_diff = w_diff_reshaped.reshape(base_weight.shape)
 
             if dora_scale is not None:
